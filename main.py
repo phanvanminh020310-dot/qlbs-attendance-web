@@ -4,12 +4,19 @@ FastAPI Server chạy trên cổng 8001 (CPU/GPU-ready qua ONNX Runtime / NumPy)
 """
 import time
 from typing import List, Optional
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from models.anti_spoof import anti_spoof_engine
 from models.face_encoder import face_encoder
+from security import (
+    configured_api_key,
+    cors_origins,
+    is_authorized,
+    validate_embedding,
+    validate_image_base64,
+)
 
 app = FastAPI(
     title="QLBS On-Premise Biometric AI Engine",
@@ -19,11 +26,21 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-AI-Service-Key"],
 )
+
+
+def require_ai_service_key(
+    x_ai_service_key: Optional[str] = Header(default=None, alias="X-AI-Service-Key"),
+) -> None:
+    if not is_authorized(x_ai_service_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Thiếu hoặc sai khóa dịch vụ AI",
+        )
 
 # --- DTO Models ---
 class LivenessRequest(BaseModel):
@@ -31,21 +48,51 @@ class LivenessRequest(BaseModel):
     challenges_passed: Optional[List[str]] = Field(default=[], description="Danh sách các thử thách động đã đạt")
     flash_reflection_delta: Optional[float] = Field(default=None, description="Độ biến thiên phản xạ quang học màn hình")
 
+    @field_validator("image_base64")
+    @classmethod
+    def validate_image(cls, value: str) -> str:
+        return validate_image_base64(value)
+
 class ExtractEmbeddingRequest(BaseModel):
     image_base64: str = Field(..., description="Ảnh khuôn mặt để trích xuất vector 512D ArcFace")
+
+    @field_validator("image_base64")
+    @classmethod
+    def validate_image(cls, value: str) -> str:
+        return validate_image_base64(value)
 
 class MatchFaceRequest(BaseModel):
     probe_embedding: List[float] = Field(..., description="Vector khuôn mặt cần xác thực")
     enrolled_embedding: List[float] = Field(..., description="Vector khuôn mặt đã lưu trong CSDL máy chủ")
+
+    @field_validator("probe_embedding", "enrolled_embedding")
+    @classmethod
+    def validate_embeddings(cls, value: List[float]) -> List[float]:
+        return validate_embedding(value)
 
 class FullVerifyRequest(BaseModel):
     image_base64: str
     enrolled_embedding: List[float]
     challenges_passed: Optional[List[str]] = []
 
+    @field_validator("image_base64")
+    @classmethod
+    def validate_image(cls, value: str) -> str:
+        return validate_image_base64(value)
+
+    @field_validator("enrolled_embedding")
+    @classmethod
+    def validate_enrolled_embedding(cls, value: List[float]) -> List[float]:
+        return validate_embedding(value)
+
 class VerifyAndExtractRequest(BaseModel):
     image_base64: str = Field(..., description="Ảnh chân dung chụp từ camera điện thoại (base64)")
     challenges_passed: Optional[List[str]] = Field(default=[], description="Danh sách các thử thách động đã đạt")
+
+    @field_validator("image_base64")
+    @classmethod
+    def validate_image(cls, value: str) -> str:
+        return validate_image_base64(value)
 
 # --- Event Khởi Động & Warmup (Chống Cold Start) ---
 @app.on_event("startup")
@@ -55,6 +102,8 @@ def warmup_models():
     Chạy 1 lượt suy luận với ảnh giả lập 320x320 để ONNX Runtime và OpenCV YuNet cấp phát bộ nhớ,
     khởi tạo thread pool CPU, loại bỏ hoàn toàn độ trễ Cold Start ở lượt quét đầu tiên của Bác sĩ!
     """
+    if not configured_api_key():
+        print("[QLBS AI Engine] CẢNH BÁO: AI_SERVICE_API_KEY chưa được đặt; endpoint AI đang ở chế độ chuyển tiếp chưa xác thực.")
     try:
         import numpy as np
         import cv2
@@ -97,7 +146,7 @@ def health_check():
         "cold_start_mitigation": "Automated Early Pre-Warming Enabled",
     }
 
-@app.post("/api/ai/verify-and-extract")
+@app.post("/api/ai/verify-and-extract", dependencies=[Depends(require_ai_service_key)])
 def verify_and_extract(req: VerifyAndExtractRequest):
     """
     Xác thực gộp một lượt duy nhất (Single-pass Pipeline):
@@ -142,7 +191,7 @@ def verify_and_extract(req: VerifyAndExtractRequest):
         "total_latency_ms": total_latency,
     }
 
-@app.post("/api/ai/liveness-pad")
+@app.post("/api/ai/liveness-pad", dependencies=[Depends(require_ai_service_key)])
 def check_liveness(req: LivenessRequest):
     """
     Kiểm tra người thật và chống giả mạo (Passive + Active Liveness PAD)
@@ -157,7 +206,7 @@ def check_liveness(req: LivenessRequest):
 
     return res
 
-@app.post("/api/ai/extract-embedding")
+@app.post("/api/ai/extract-embedding", dependencies=[Depends(require_ai_service_key)])
 def extract_embedding(req: ExtractEmbeddingRequest):
     """
     Trích xuất vector đặc trưng khuôn mặt chuẩn hoá L2 Norm (ArcFace 512D)
@@ -167,7 +216,7 @@ def extract_embedding(req: ExtractEmbeddingRequest):
         raise HTTPException(status_code=400, detail=res.get("error", "Lỗi trích xuất vector"))
     return res
 
-@app.post("/api/ai/match-face")
+@app.post("/api/ai/match-face", dependencies=[Depends(require_ai_service_key)])
 def match_face(req: MatchFaceRequest):
     """
     So khớp độ tương đồng giữa 2 vector khuôn mặt (Cosine Similarity & Euclidean Distance)
@@ -179,7 +228,7 @@ def match_face(req: MatchFaceRequest):
         )
     return face_encoder.compare_embeddings(req.probe_embedding, req.enrolled_embedding)
 
-@app.post("/api/ai/full-verify")
+@app.post("/api/ai/full-verify", dependencies=[Depends(require_ai_service_key)])
 def full_verify(req: FullVerifyRequest):
     """
     Xác thực toàn diện một chạm (< 50ms): Chống giả mạo PAD + Trích xuất vector + So khớp mẫu CSDL
