@@ -13,6 +13,9 @@ services:
     environment:
       - PORT=8001
       - WORKERS=${WORKERS:-2}
+      - AI_SERVICE_API_KEY=${AI_SERVICE_API_KEY:-}
+      - AI_CORS_ORIGINS=${AI_CORS_ORIGINS:-}
+      - AI_MAX_IMAGE_BASE64_CHARS=${AI_MAX_IMAGE_BASE64_CHARS:-8000000}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
       interval: 15s
